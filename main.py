@@ -20,21 +20,16 @@ from kivy.utils import platform
 
 from grades_core import process_grades
 
-# ---------------------------------------------------------------------------
-# دعم العربية في Kivy: خط عربي + تشكيل الحروف (reshape) + ترتيب الاتجاه (bidi).
-# Kivy على Android لا يربط الحروف العربية ولا يعكس اتجاهها تلقائياً،
-# والخط الافتراضي (Roboto) لا يحتوي على الحروف العربية.
-# ---------------------------------------------------------------------------
 try:
     import arabic_reshaper
     from bidi.algorithm import get_display
-except Exception:  # المكتبتان غير متوفرتين: يعمل التطبيق لكن بدون تشكيل
+except Exception:
     arabic_reshaper = None
     get_display = None
 
 _ARABIC_RE = re.compile('[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]')
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
-RESULT_OK = -1  # قيمة android.app.Activity.RESULT_OK
+RESULT_OK = -1
 
 
 def _register_arabic_font():
@@ -70,12 +65,7 @@ def _shape_line(line):
 
 
 def shape_arabic(text, max_chars=None):
-    """يحوّل نصاً منطقياً (ترتيب الكتابة) إلى نص جاهز للعرض في Kivy.
-
-    يتم تقسيم الأسطر الطويلة أولاً (حسب ترتيب الكتابة) ثم يُشكَّل كل سطر
-    على حدة، حتى لا يعكس Kivy ترتيب الأسطر عند الالتفاف التلقائي.
-    يجب استدعاؤها مرة واحدة فقط على النص الأصلي.
-    """
+    """يحوّل نصاً منطقياً إلى نص جاهز للعرض في Kivy."""
     if text is None:
         return ''
     out = []
@@ -187,23 +177,19 @@ class GradesAndroidApp(App):
             self._bind_android_activity()
         return self.root_panel
 
-    # ----- أدوات النص العربي -----
     def _max_chars(self, widget, available=None):
         available = available or (Window.width - dp(48))
         size = max(float(widget.font_size), 1.0)
         return max(12, int(available / (size * 0.55)))
 
     def _set_text(self, widget, text):
-        """يضبط نصاً منطقياً على عنصر بعد تشكيله."""
         widget.text = shape_arabic(text, self._max_chars(widget))
 
     def _shape_widget_tree(self, root):
-        """يشكّل نصوص KV الأصلية مرة واحدة عند بدء التطبيق."""
         for widget in root.walk(restrict=True):
             if isinstance(widget, Label):
                 widget.text = shape_arabic(widget.text, self._max_chars(widget))
 
-    # ----- Android -----
     def _bind_android_activity(self):
         try:
             from android import activity
@@ -259,8 +245,6 @@ class GradesAndroidApp(App):
         self.root_panel.ids.save_button.disabled = True
 
     def _on_activity_result(self, request_code, result_code, intent):
-        # يُستدعى من خيط واجهة Android وليس من خيط Kivy، لذلك نقرأ القيم
-        # البسيطة فقط هنا ثم ننقل العمل الفعلي إلى خيط Kivy الرئيسي.
         try:
             if request_code not in (self.OPEN_REQUEST, self.SAVE_REQUEST):
                 return
@@ -294,130 +278,125 @@ class GradesAndroidApp(App):
     def _copy_uri_to_private(self, uri):
         from jnius import autoclass
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
+        Array = autoclass('java.lang.reflect.Array')
+        Byte = autoclass('java.lang.Byte')
         activity = PythonActivity.mActivity
         resolver = activity.getContentResolver()
         name = self._display_name(uri) or 'grades_input.xlsx'
-        if not name.lower().endswith(('.xlsx', '.xlsm')):
-            self.show_message('ملف غير مدعوم', 'يرجى اختيار ملف Excel بصيغة xlsx أو xlsm.')
-            return
-        local_path = os.path.join(self.user_data_dir, name)
-        from jnius import jarray
-        stream = resolver.openInputStream(uri)
-        try:
-            with open(local_path, 'wb') as target:
-                buffer = jarray('b')(64 * 1024)
-                while True:
-                    count = stream.read(buffer)
-                    if count <= 0:
-                        break
-                    target.write(bytes((buffer[i] & 0xff) for i in range(count)))
-        finally:
-            stream.close()
-        self.selected_path = local_path
-        self.result_path = None
-        self._set_text(self.root_panel.ids.selected_file, name)
-        self._set_text(self.root_panel.ids.status,
-                       'تم اختيار الملف بنجاح. اضغط زر حساب المتوسطات.')
-        self.root_panel.ids.save_button.disabled = True
-
-    def _display_name(self, uri):
-        from jnius import autoclass
-        PythonActivity = autoclass('org.kivy.android.PythonActivity')
-        activity = PythonActivity.mActivity
-        resolver = activity.getContentResolver()
-        cursor = resolver.query(uri, None, None, None, None)
-        if cursor is None:
-            return None
-        try:
-            if cursor.moveToFirst():
-                index = cursor.getColumnIndex('_display_name')
-                if index >= 0:
-                    return str(cursor.getString(index))
-        finally:
-            cursor.close()
-        return None
-
-    def process_selected_file(self):
-        if not self.selected_path or not os.path.isfile(self.selected_path):
-            self.show_message('تنبيه', 'يرجى اختيار ملف Excel أولاً.')
-            return
-        self._set_text(self.root_panel.ids.status, 'جارٍ حساب المتوسطات...')
-        self.root_panel.ids.save_button.disabled = True
-        try:
-            self.result_path, details = process_grades(self.selected_path)
-            self._set_text(self.root_panel.ids.status,
-                           details + '\n\nأصبح ملف النتائج جاهزاً للحفظ.')
-            self.root_panel.ids.save_button.disabled = False
-            self.show_message('اكتملت الحسابات',
-                              details + '\n\nاضغط زر حفظ ملف النتائج لاختيار مكان الحفظ.')
-        except Exception as exc:
-            self.result_path = None
-            self._set_text(self.root_panel.ids.status,
-                           'لم تكتمل العملية. راجع رسالة الخطأ.')
-            self.show_message('تعذر معالجة الملف', str(exc) + '\n\n' + traceback.format_exc())
-
-    def save_result(self):
-        if not self.result_path or not os.path.isfile(self.result_path):
-            self.show_message('تنبيه', 'لا يوجد ملف نتائج جاهز للحفظ.')
-            return
-        if platform == 'android':
-            self._launch_create_document()
-        else:
-            self.show_message('ملف النتائج', 'تم إنشاء الملف هنا:\n' + self.result_path)
-
-    def _launch_create_document(self):
-        try:
-            from jnius import autoclass
-            Intent = autoclass('android.content.Intent')
-            intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
-            intent.addCategory(Intent.CATEGORY_OPENABLE)
-            ext = os.path.splitext(self.result_path)[1].lower()
-            mime = ('application/vnd.ms-excel.sheet.macroEnabled.12' if ext == '.xlsm' else
-                    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-            intent.setType(mime)
-            intent.putExtra(Intent.EXTRA_TITLE, os.path.basename(self.result_path))
-            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            PythonActivity.mActivity.startActivityForResult(intent, self.SAVE_REQUEST)
-        except Exception as exc:
-            self.show_message('تعذر فتح نافذة الحفظ', str(exc))
-
-    def _copy_private_to_uri(self, source_path, uri):
-        from jnius import autoclass
-        PythonActivity = autoclass('org.kivy.android.PythonActivity')
-        activity = PythonActivity.mActivity
-        resolver = activity.getContentResolver()
-        from jnius import jarray
-        # الوضع "wt" يقتطع الملف الموجود قبل الكتابة، حتى لا تبقى بقايا قديمة
-        # إذا اختار المستخدم ملفاً موجوداً لاستبداله.
-        stream = resolver.openOutputStream(uri, 'wt')
-        try:
-            with open(source_path, 'rb') as source:
-                while True:
-                    chunk = source.read(64 * 1024)
-                    if not chunk:
-                        break
-                    signed_bytes = [value if value < 128 else value - 256 for value in chunk]
-                    java_chunk = jarray('b')(signed_bytes)
-                    stream.write(java_chunk, 0, len(java_chunk))
-            stream.flush()
-        finally:
-            stream.close()
-        self._set_text(self.root_panel.ids.status,
-                       'تم حفظ ملف النتائج بنجاح في المكان الذي اخترته.')
-        self.show_message('تم الحفظ', 'تم حفظ ملف النتائج بنجاح.')
-
-    def show_message(self, title, message):
-        box = BoxLayout(orientation='vertical', padding=dp(12), spacing=dp(10))
-        label = Label(text_size=(dp(300), None), halign='center', valign='middle')
-        label.text = shape_arabic(message, self._max_chars(label, dp(300)))
-        box.add_widget(label)
-        close = Button(text=shape_arabic('إغلاق'), size_hint_y=None, height=dp(46))
-        box.add_widget(close)
-        popup = Popup(title=shape_arabic(title), content=box, size_hint=(0.92, 0.70))
-        close.bind(on_release=popup.dismiss)
-        popup.open()
-
-
-if __name__ == '__main__':
-    GradesAndroidApp().run()
+يُرجى استخدام الرمز البرمجي بحذر.
+if not name.lower().endswith(('.xlsx', '.xlsm')):
+self.show_message('ملف غير مدعوم', 'يرجى اختيار ملف Excel بصيغة xlsx أو xlsm.')
+return
+local_path = os.path.join(self.user_data_dir, name)
+stream = resolver.openInputStream(uri)
+try:
+with open(local_path, 'wb') as target:
+buffer = Array.newInstance(Byte.TYPE, 64 * 1024)
+while True:
+count = stream.read(buffer)
+if count <= 0:
+break
+target.write(bytes((buffer[i] & 0xff) for i in range(count)))
+finally:
+stream.close()
+self.selected_path = local_path
+self.result_path = None
+self._set_text(self.root_panel.ids.selected_file, name)
+self._set_text(self.root_panel.ids.status,
+'تم اختيار الملف بنجاح. اضغط زر حساب المتوسطات.')
+self.root_panel.ids.save_button.disabled = True
+def _display_name(self, uri):
+from jnius import autoclass
+PythonActivity = autoclass('org.kivy.android.PythonActivity')
+activity = PythonActivity.mActivity
+resolver = activity.getContentResolver()
+cursor = resolver.query(uri, None, None, None, None)
+if cursor is None:
+return None
+try:
+if cursor.moveToFirst():
+index = cursor.getColumnIndex('_display_name')
+if index >= 0:
+return str(cursor.getString(index))
+finally:
+cursor.close()
+return None
+def process_selected_file(self):
+if not self.selected_path or not os.path.isfile(self.selected_path):
+self.show_message('تنبيه', 'يرجى اختيار ملف Excel أولاً.')
+return
+self._set_text(self.root_panel.ids.status, 'جارٍ حساب المتوسطات...')
+self.root_panel.ids.save_button.disabled = True
+try:
+self.result_path, details = process_grades(self.selected_path)
+self._set_text(self.root_panel.ids.status,
+details + '\n\nأصبح ملف النتائج جاهزاً للحفظ.')
+self.root_panel.ids.save_button.disabled = False
+self.show_message('اكتملت الحسابات',
+details + '\n\nاضغط زر حفظ ملف النتائج لاختيار مكان الحفظ.')
+except Exception as exc:
+self.result_path = None
+self._set_text(self.root_panel.ids.status,
+'لم تكتمل العملية. راجع رسالة الخطأ.')
+self.show_message('تعذر معالجة الملف', str(exc) + '\n\n' + traceback.format_exc())
+def save_result(self):
+if not self.result_path or not os.path.isfile(self.result_path):
+self.show_message('تنبيه', 'لا يوجد ملف نتائج جاهز للحفظ.')
+return
+if platform == 'android':
+self._launch_create_document()
+else:
+self.show_message('ملف النتائج', 'تم إنشاء الملف هنا:\n' + self.result_path)
+def _launch_create_document(self):
+try:
+from jnius import autoclass
+Intent = autoclass('android.content.Intent')
+intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+intent.addCategory(Intent.CATEGORY_OPENABLE)
+ext = os.path.splitext(self.result_path)[1].lower()
+mime = ('application/vnd.ms-excel.sheet.macroEnabled.12' if ext == '.xlsm' else
+'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+intent.setType(mime)
+intent.putExtra(Intent.EXTRA_TITLE, os.path.basename(self.result_path))
+intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+PythonActivity = autoclass('org.kivy.android.PythonActivity')
+PythonActivity.mActivity.startActivityForResult(intent, self.SAVE_REQUEST)
+except Exception as exc:
+self.show_message('تعذر فتح نافذة الحفظ', str(exc))
+def _copy_private_to_uri(self, source_path, uri):
+from jnius import autoclass
+PythonActivity = autoclass('org.kivy.android.PythonActivity')
+Array = autoclass('java.lang.reflect.Array')
+Byte = autoclass('java.lang.Byte')
+activity = PythonActivity.mActivity
+resolver = activity.getContentResolver()
+stream = resolver.openOutputStream(uri, 'wt')
+try:
+with open(source_path, 'rb') as source:
+while True:
+chunk = source.read(64 * 1024)
+if not chunk:
+break
+java_chunk = Array.newInstance(Byte.TYPE, len(chunk))
+for idx, value in enumerate(chunk):
+java_chunk[idx] = value if value < 128 else value - 256
+stream.write(java_chunk, 0, len(java_chunk))
+stream.flush()
+finally:
+stream.close()
+self._set_text(self.root_panel.ids.status,
+'تم حفظ ملف النتائج بنجاح في المكان الذي اخترته.')
+self.show_message('تم الحفظ', 'تم حفظ ملف النتائج بنجاح.')
+def show_message(self, title, message):
+box = BoxLayout(orientation='vertical', padding=dp(12), spacing=dp(10))
+label = Label(text_size=(dp(300), None), halign='center', valign='middle')
+self._set_text(label, message)
+box.add_widget(label)
+btn = Button(text=shape_arabic('إغلاق'), size_hint_y=None, height=dp(46))
+box.add_widget(btn)
+popup = Popup(title=shape_arabic(title), content=box,
+size_hint=(0.92, 0.72), auto_dismiss=True)
+btn.bind(on_release=popup.dismiss)
+popup.open()
+if name == 'main':
+GradesAndroidApp().run()
