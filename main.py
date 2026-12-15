@@ -431,4 +431,3 @@ class GradesAndroidApp(App):
 
 if __name__ == '__main__':
     GradesAndroidApp().run()
-
