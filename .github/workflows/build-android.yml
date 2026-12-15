@@ -10,9 +10,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    env:
+      ANDROID_API: "33"
+      BUILD_TOOLS: "33.0.2"
 
     steps:
       # 1. تحميل ملفات المشروع
@@ -53,68 +62,82 @@ jobs:
             libffi-dev \
             libssl-dev
 
-      # 5. إعداد Android SDK وقبول التراخيص
-      # لا نثبت الحزم من هنا لتجنب خطأ تجميع الأسماء
+      # 5. إعداد cmdline-tools وقبول التراخيص (بدون حزم إضافية)
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
           packages: ''
 
-      # 6. تثبيت حزم Android المطلوبة
+      # 6. قبول التراخيص صراحةً + تثبيت كل حزمة كوسيط مستقل
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -e
 
-          echo "Installing Android SDK packages..."
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          [ -n "$SDK" ] || { echo "ERROR: Android SDK path not found"; exit 1; }
+          echo "Android SDK: $SDK"
 
-          sdkmanager \
+          # yes ينهي بإشارة SIGPIPE، لذلك نعطّل pipefail هنا فقط
+          set +o pipefail
+          yes | sdkmanager --sdk_root="$SDK" --licenses > /dev/null || true
+          set -o pipefail
+
+          sdkmanager --sdk_root="$SDK" --install \
             "platform-tools" \
-            "platforms;android-33" \
-            "build-tools;33.0.2"
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${BUILD_TOOLS}"
 
-          echo "Android SDK packages installed."
+          echo "Installed packages:"
+          sdkmanager --sdk_root="$SDK" --list_installed
 
-      # 7. إعداد مسار sdkmanager الذي يحتاجه Buildozer
-      - name: Configure SDK manager path
+      # 7. توفير المسارات التي قد يبحث عنها Buildozer
+      # ملفات SDK على الـ runner مملوكة لـ root، لذلك نستخدم sudo ولا نستخدم chmod
+      - name: Configure sdkmanager paths for Buildozer
         shell: bash
         run: |
           set -e
 
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
 
-          if [ -z "$SDK" ]; then
-            echo "ERROR: Android SDK path not found"
-            exit 1
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \( -type f -o -type l \) -name sdkmanager | sort -V | tail -n 1)
+          [ -n "$SDKMANAGER" ] || { echo "ERROR: sdkmanager not found"; exit 1; }
+          echo "sdkmanager: $SDKMANAGER"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            sudo chmod +x "$SDKMANAGER"
           fi
 
-          echo "Android SDK: $SDK"
+          # المسار القديم: tools/bin/sdkmanager
+          sudo mkdir -p "$SDK/tools/bin"
+          sudo ln -sf "$(readlink -f "$SDKMANAGER")" "$SDK/tools/bin/sdkmanager"
 
-          SDKMANAGER=$(find "$SDK/cmdline-tools" \
-            -type f -name sdkmanager | sort -V | tail -n 1)
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found"
-            find "$SDK" -name sdkmanager || true
-            exit 1
+          # المسار الحديث: cmdline-tools/latest
+          if [ ! -e "$SDK/cmdline-tools/latest" ]; then
+            CMDLINE_DIR="$(dirname "$(dirname "$(readlink -f "$SDKMANAGER")")")"
+            sudo ln -s "$CMDLINE_DIR" "$SDK/cmdline-tools/latest"
           fi
 
-          mkdir -p "$SDK/tools/bin"
-          ln -sf "$SDKMANAGER" "$SDK/tools/bin/sdkmanager"
+          echo "ANDROIDSDK=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          chmod +x "$SDKMANAGER"
-
-          echo "sdkmanager configured:"
           ls -l "$SDK/tools/bin/sdkmanager"
-
-          test -d "$SDK/platforms/android-33"
-          test -d "$SDK/build-tools/33.0.2"
+          test -x "$SDK/tools/bin/sdkmanager"
+          test -d "$SDK/platforms/android-${ANDROID_API}"
+          test -d "$SDK/build-tools/${BUILD_TOOLS}"
           test -d "$SDK/platform-tools"
+
+          # buildozer.spec يحدد android.sdk_path يدويًا، نتأكد أنه يطابق الفعلي
+          SPEC_SDK=$(grep -E '^android.sdk_path' buildozer.spec | sed 's/.*=[[:space:]]*//' | tr -d '\r')
+          if [ -n "$SPEC_SDK" ] && [ "$SPEC_SDK" != "$SDK" ]; then
+            echo "ERROR: android.sdk_path in buildozer.spec ($SPEC_SDK) != actual SDK ($SDK)"
+            exit 1
+          fi
 
           echo "Android SDK verification successful."
 
-      # 8. تثبيت Buildozer
+      # 8. تثبيت Buildozer ومتطلباته
       - name: Install Buildozer
         run: |
           python -m pip install --upgrade pip
@@ -122,7 +145,14 @@ jobs:
           python -m pip install \
             "buildozer==1.5.0" \
             "Cython==0.29.36" \
-            "setuptools<70"
+            "setuptools<70" \
+            virtualenv \
+            sh \
+            appdirs \
+            colorama \
+            jinja2 \
+            toml \
+            build
 
           buildozer --version
           cython --version
@@ -139,46 +169,33 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-grades-android-
 
-      # 10. التحقق من بيئة البناء
+      # 10. التحقق من البيئة قبل البناء
       - name: Verify build environment
         shell: bash
         run: |
           set -e
-
-          echo "===== JAVA ====="
           echo "JAVA_HOME=$JAVA_HOME"
           java -version
           javac -version
-
-          echo "===== PYTHON ====="
           python --version
-
-          echo "===== BUILDOZER ====="
           buildozer --version
 
-          echo "===== ANDROID SDK ====="
-          echo "ANDROID_HOME=$ANDROID_HOME"
-
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-
           test -x "$SDK/tools/bin/sdkmanager"
-          test -d "$SDK/platforms/android-33"
-          test -d "$SDK/build-tools/33.0.2"
-          test -d "$SDK/platform-tools"
+          test -d "$SDK/platforms/android-${ANDROID_API}"
+          test -d "$SDK/build-tools/${BUILD_TOOLS}"
 
+          test -f main.py
+          test -f buildozer.spec
+          test -f fonts/Amiri-Regular.ttf
           echo "All build requirements are available."
 
-      # 11. تنظيف البناء السابق
-      - name: Clean previous build
-        run: |
-          buildozer android clean || true
-
-      # 12. بناء تطبيق Android
+      # 11. بناء APK (بدون clean حتى يعمل الـ cache)
       - name: Build debug APK
         run: |
           buildozer -v android debug
 
-      # 13. التحقق من إنشاء APK
+      # 12. التحقق الفعلي من APK
       - name: Verify APK
         shell: bash
         run: |
@@ -186,21 +203,30 @@ jobs:
 
           mkdir -p artifacts
 
-          APK=$(find bin -maxdepth 1 \
-            -type f -name "*.apk" -print -quit)
-
+          APK=$(find bin -maxdepth 1 -type f -name "*.apk" -print -quit)
           if [ -z "$APK" ]; then
             echo "ERROR: APK was not generated"
             ls -lah bin/ || true
             exit 1
           fi
 
-          cp "$APK" artifacts/Grades-Calculator-Android.apk
+          unzip -tq "$APK"
+          unzip -l "$APK" | grep -q "AndroidManifest.xml"
+          unzip -l "$APK" | grep -q "classes.dex"
 
-          echo "APK generated successfully:"
+          SIZE=$(stat -c%s "$APK")
+          echo "APK size: $SIZE bytes"
+          [ "$SIZE" -gt 5000000 ] || { echo "ERROR: APK too small"; exit 1; }
+
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          AAPT="$SDK/build-tools/${BUILD_TOOLS}/aapt"
+          "$AAPT" dump badging "$APK" | grep -E "^package:|^sdkVersion|^targetSdkVersion"
+          "$AAPT" dump badging "$APK" | grep -q "^sdkVersion:'29'"
+
+          cp "$APK" artifacts/Grades-Calculator-Android.apk
           ls -lh artifacts/
 
-      # 14. رفع APK
+      # 13. رفع APK
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
@@ -209,3 +235,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # 14. رفع السجلات عند الفشل لتسهيل التشخيص
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildozer-logs
+          path: |
+            .buildozer/logs/
+            bin/
+          if-no-files-found: ignore
+          retention-days: 7
