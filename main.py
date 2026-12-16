@@ -2,6 +2,7 @@
 """واجهة Android لبرنامج رصد المتوسطات - اختيار وحفظ عبر منتقي ملفات النظام."""
 import os
 import re
+import shutil
 import textwrap
 import traceback
 
@@ -88,14 +89,6 @@ def shape_arabic(text, max_chars=None):
             lines = [paragraph]
         out.extend(_shape_line(item) for item in lines)
     return '\n'.join(out)
-
-
-def _java_byte_array(size):
-    """ينشئ مصفوفة byte[] جافا عبر java.lang.reflect.Array بدلاً من jarray."""
-    from jnius import autoclass
-    Array = autoclass('java.lang.reflect.Array')
-    Byte = autoclass('java.lang.Byte')
-    return Array.newInstance(Byte.TYPE, size)
 
 
 KV = r'''
@@ -309,19 +302,14 @@ class GradesAndroidApp(App):
             self.show_message('ملف غير مدعوم', 'يرجى اختيار ملف Excel بصيغة xlsx أو xlsm.')
             return
         local_path = os.path.join(self.user_data_dir, name)
-        Array = autoclass('java.lang.reflect.Array')
-        stream = resolver.openInputStream(uri)
-        try:
-            with open(local_path, 'wb') as target:
-                buffer = _java_byte_array(64 * 1024)
-                while True:
-                    count = stream.read(buffer)
-                    if count <= 0:
-                        break
-                    target.write(bytes((Array.getByte(buffer, i) & 0xff)
-                                       for i in range(count)))
-        finally:
-            stream.close()
+        # نفتح الملف كـ file descriptor وننسخه بدوال بايثون العادية، بدل مصفوفات
+        # Java (jarray) التي ترفضها pyjnius في هذه النسخة.
+        pfd = resolver.openFileDescriptor(uri, 'r')
+        if pfd is None:
+            raise IOError('تعذر فتح الملف المحدد من مصدره.')
+        fd = pfd.detachFd()
+        with os.fdopen(fd, 'rb') as source, open(local_path, 'wb') as target:
+            shutil.copyfileobj(source, target, 256 * 1024)
         self.selected_path = local_path
         self.result_path = None
         self._set_text(self.root_panel.ids.selected_file, name)
@@ -396,29 +384,24 @@ class GradesAndroidApp(App):
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
         activity = PythonActivity.mActivity
         resolver = activity.getContentResolver()
-        Array = autoclass('java.lang.reflect.Array')
         # الوضع "wt" يقتطع الملف الموجود قبل الكتابة، حتى لا تبقى بقايا قديمة
         # إذا اختار المستخدم ملفاً موجوداً لاستبداله.
-        stream = resolver.openOutputStream(uri, 'wt')
-        try:
-            with open(source_path, 'rb') as source:
-                while True:
-                    chunk = source.read(64 * 1024)
-                    if not chunk:
-                        break
-                    java_chunk = _java_byte_array(len(chunk))
-                    for i, value in enumerate(chunk):
-                        Array.setByte(java_chunk, i, value if value < 128 else value - 256)
-                    stream.write(java_chunk, 0, len(chunk))
-            stream.flush()
-        finally:
-            stream.close()
+        pfd = resolver.openFileDescriptor(uri, 'wt')
+        if pfd is None:
+            raise IOError('تعذر فتح مكان الحفظ المحدد.')
+        fd = pfd.detachFd()
+        with open(source_path, 'rb') as source, os.fdopen(fd, 'wb') as target:
+            shutil.copyfileobj(source, target, 256 * 1024)
+            target.flush()
         self._set_text(self.root_panel.ids.status,
                        'تم حفظ ملف النتائج بنجاح في المكان الذي اخترته.')
         self.show_message('تم الحفظ', 'تم حفظ ملف النتائج بنجاح.')
 
     def show_message(self, title, message):
         box = BoxLayout(orientation='vertical', padding=dp(12), spacing=dp(10))
+        message = str(message)
+        if len(message) > 1200:
+            message = '...' + message[-1200:]
         label = Label(text_size=(dp(300), None), halign='center', valign='middle')
         label.text = shape_arabic(message, self._max_chars(label, dp(300)))
         box.add_widget(label)
